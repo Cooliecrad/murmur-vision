@@ -1,0 +1,253 @@
+# encoding: utf-8
+import cv2
+import cv2.typing
+import numpy as np
+
+from ps.colors import *
+from logging import getLogger
+
+import ps.configure as CONFIG
+from ps.window_ctl import WindowCtl
+from ps.predict import SimplePredict, FusionPredict
+from ps.detect import Detect
+from ps.transform.perspective import CrdTransform
+from ps.param_scroll import ParamScroll
+import ps.coordinate as v2d
+import ring_filiter as rf
+
+logger = getLogger(__name__)
+
+#OpenCV定义的结构元素
+class RingDetect(ParamScroll):
+    def __init__(self):
+        super().__init__()
+        # 高斯模糊参数，中值滤波参数
+        self.Gaussian_Blur = (3, 3)
+        self.medianBlur = 3
+        # param1（canny的最大值，最小值为最大值的一半），param2（阈值），minRadius
+        # （最小半径），maxRadius（最大半径）
+        # 色环间距（这个值越大判断色环为两个圆需要的距离越大）
+        self.Hough_param1 = 80
+        self.Hough_param2 = 30
+        self.Hough_min_r = 40
+        self.Hought_max_r = 80
+        self.separation_distance = 100
+    
+    def __len__(self):
+        return 4
+    
+    def __getitem__(self, key):
+        if key == 0:
+            return self.Hough_param1
+        elif key == 1:
+            return self.Hough_param2
+        elif key == 3:
+            return self.Hough_min_r
+        elif key == 4:
+            return self.Hought_max_r
+        
+    def __setitem__(self, key, value):
+        if key == 0:
+            self.Hough_param1 = value
+        elif key == 1:
+            self.Hough_param2 = value
+        elif key == 3:
+            self.Hough_min_r = value
+        elif key == 4:
+            self.Hought_max_r = value
+    
+    def preprocess(self, frame) -> cv2.typing.MatLike:
+        """降噪方法：原图->选定颜色->高斯模糊->灰度图->中值模糊
+
+        Args:
+            Gaussian_Blur: 高斯模糊参数
+            medianBlur: 中值滤波参数
+
+        Returns:
+            处理好图片的拷贝
+        """
+        gray_img = cv2.GaussianBlur(frame, self.Gaussian_Blur, 0)  # 高斯模糊
+        gray_img = cv2.medianBlur(gray_img, self.medianBlur)
+        return gray_img
+
+    def find_center(self, frame) -> None | tuple[np.ndarray, np.ndarray]:
+        """查找新的中心点
+        Returns:
+            numpy.ndarray: 圆环中心位置
+            numpy.ndarray: 所有圆环的位置
+        """
+        rings = self.__find_rings(frame)
+        if rings is None:
+            return None
+
+        return Detect.cluster(rings, self.separation_distance), rings
+
+    def __find_rings(self, frame) -> np.ndarray:
+        """定位图片中所有的圆环
+
+        Args:
+            frame: 
+
+        Returns:
+            np.array | None: 圆环数组 [[x1, y2, r1], [x2, y2, r2], ...]
+        """
+        # 基本上按照opencv文档上的流程
+        # 霍夫圆检测
+        circles = cv2.HoughCircles(frame, cv2.HOUGH_GRADIENT, 1, 1,
+                                    param1=self.Hough_param1,
+                                    param2=self.Hough_param2,
+                                    minRadius=self.Hough_min_r,
+                                    maxRadius=self.Hought_max_r)
+        if circles is None:
+            return None
+
+        circles = np.int16(np.around(circles[0, :]))
+        if CONFIG.VIDEO_RING_DRAW:
+            for circle in circles:
+                cv2.circle(frame, circle[0:2], circle[2], (0, 255, 0), 1)
+
+        return circles
+
+    
+class RingDetectManager:
+    def __init__(self):
+        self.__ring_detect = RingDetect()   
+        self.__predicts = {
+            ColorDefine.RED: SimplePredict((0, 0), CONFIG.HUNG_RES, 180),
+            ColorDefine.GREEN: SimplePredict((0, 0), CONFIG.HUNG_RES, 180),
+            ColorDefine.BLUE: SimplePredict((0, 0), CONFIG.HUNG_RES, 180),
+        }
+        self.__fusions = {
+            ColorDefine.RED: FusionPredict(5),
+            ColorDefine.GREEN: FusionPredict(5),
+            ColorDefine.BLUE: FusionPredict(5),
+        }
+
+    def __find_center(self, frame, color: ColorDefine) -> np.ndarray | None:
+        """传入数据, 识别出图片中的圆环中心
+        
+        Args:
+            frame: 图像
+        
+        Returns:
+            np.ndarray | None: 如果有圆环被识别出来，返回圆环的位置
+        """
+        image = Detect.filiter_color(frame, CONFIG.RING_RANGES[color])
+        image = self.__ring_detect.preprocess(image)
+        ret = self.__ring_detect.find_center(image)
+        if ret is None:
+            return None
+
+        result, rings = ret
+        if CONFIG.VIDEO_DEBUG_OUTPUT:
+            for ring in rings:
+                cv2.circle(frame, ring[0:2], ring[2], (0, 0, 255))
+ 
+        return result
+
+    def __pred_find_center(self, frame, color: ColorDefine)-> np.ndarray | None:
+        """传入原始图像，通过预测尝试识别出图片中的圆环中心
+
+        Args:
+            frame: 原始图像
+
+        Returns:
+            np.ndarray | None: 是否有圆环被识别出来，圆环的位置
+        """
+        ret = self.__predicts[color].read()
+        if ret is None:
+            return None
+
+        lower, upper = ret
+        # x, y, w, h
+        image = frame[lower[1]: upper[1], lower[0]: upper[0]]
+        
+        if CONFIG.VIDEO_DEBUG_OUTPUT:
+            cv2.rectangle(frame, lower, upper, (0, 0, 255))
+        
+        ring = self.__find_center(image, color)
+        if ring is not None:
+            ring.x += lower[0]
+            ring.y += lower[1]
+        return ring
+
+    def find_center(self, frame, color: ColorDefine) -> np.ndarray | None:
+        """传入原始图像，识别出图片中的圆环中心。如果预测失败，会识别全图
+
+        Args:
+            frame: 原始图像
+        
+        Returns:
+            np.ndarray | None: 是否有圆环被识别出来，圆环的位置
+        """
+        ret = self.__pred_find_center(frame, color)
+        # 预测失败，尝试全图
+        if ret is None:
+            ret = self.__find_center(frame, color)
+            # 全图搜素还失败，说明没找到
+            if ret is None:
+                self.__predicts[color].clear() # 全图搜素失败，认为离开图片范围
+                return None
+
+        self.__predicts[color].write(ret.center)
+        return ret
+
+
+    def find_center_fusion(self, frame, color: ColorDefine) -> np.ndarray | None:
+        """传入原始图像，识别出图片中的圆环中心。如果预测失败，会识别全图。
+        会通过多帧叠加来确定圆环位置，所以不可以在运动中使用
+
+        Args:
+            frame: 原始图像
+        
+        Returns:
+            np.ndarray | None: 是否有圆环被识别出来，圆环的位置
+        """
+        ring = self.find_center(frame, color)
+        if ring is None:
+            self.__fusions[color].clear()
+        else:
+            self.__fusions[color].write(ring.center)
+            ret = self.__fusions[color].read()
+            if ret is None: # 没识别出的情况
+                return None
+            self.__fusions[color].clear()
+            return Ring(ret[0], ret[1])
+
+    def diff_angle(self, frame, crd_tf: CrdTransform) -> tuple[list, float | None]:
+        """传入数据, 识别出图片中的圆环中心的角度
+        
+        Args:
+            frame: 原始图像
+            crd_tf (CrdTransform): 用来变换屏幕坐标
+        Returns:
+            tuple[list, float | None]: 识别出的圆环列表 旋转角角度
+        """
+        raw_points = []
+        center_x = []
+        center_y = []
+        for color in CONFIG.ITEM_RANGES:
+            ring = self.find_center(frame, color)
+            if ring is not None:
+                center = ring.center
+                raw_points.append(center)
+                center = crd_tf.shift(center)
+                center = crd_tf.transform(center)
+                center_x.append(center[0])
+                center_y.append(center[1])
+
+        if len(center_x) > 1:
+            slope, intercept = np.polyfit(center_x, center_y, 1)
+            return raw_points, float(np.arctan(slope))
+        else:
+            return raw_points, None
+
+
+if __name__ == "__main__":
+    ring1 = Ring(1, 2, 3)
+    ring2 = Ring(5, 7, 11)
+    ring1 += ring2
+    ring3 = ring1 + ring2
+    ring3 *= 2
+    ring3 /= 3
+    print()
